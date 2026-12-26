@@ -24,6 +24,7 @@ pub(crate) struct Core<'s, M: 's, S> {
     searcher: &'s Searcher,
     sink: S,
     binary: bool,
+    multi_line: bool,
     pos: usize,
     absolute_byte_offset: u64,
     binary_byte_offset: Option<usize>,
@@ -45,12 +46,14 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     ) -> Core<'s, M, S> {
         let line_number =
             if searcher.config.line_number { Some(1) } else { None };
+        let multi_line = searcher.multi_line_with_matcher(&matcher);
         let core = Core {
             config: &searcher.config,
             matcher,
             searcher,
             sink,
             binary,
+            multi_line,
             pos: 0,
             absolute_byte_offset: 0,
             binary_byte_offset: None,
@@ -62,7 +65,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             has_matched: false,
             count: 0,
         };
-        if !core.searcher.multi_line_with_matcher(&core.matcher) {
+        if !core.multi_line {
             if core.is_line_by_line_fast() {
                 log::trace!("searcher core: will use fast line searcher");
             } else {
@@ -650,8 +653,18 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             if self.last_line_counted >= upto {
                 return;
             }
-            let slice = &buf[self.last_line_counted..upto];
-            let count = lines::count(slice, self.config.line_term.as_byte());
+            let line_term = self.config.line_term.as_byte();
+            // When consecutive lines are reported (e.g., with context or with
+            // an inverted match), the only line not counted yet is the last
+            // one reported. In that case, there's no need to scan it again.
+            let count = if !self.multi_line
+                && upto == self.last_line_visited
+                && buf[upto - 1] == line_term
+            {
+                1
+            } else {
+                lines::count(&buf[self.last_line_counted..upto], line_term)
+            };
             *line_number += count;
             self.last_line_counted = upto;
         }
