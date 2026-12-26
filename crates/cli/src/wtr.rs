@@ -1,6 +1,81 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 
-use termcolor::HyperlinkSpec;
+use termcolor::{HyperlinkSpec, WriteColor};
+
+/// A block buffered writer to stdout whose buffer grows as it's being used.
+///
+/// Every flush costs up to two system calls, since `std::io::Stdout` is itself
+/// line buffered: it writes everything up to the last line terminator first and
+/// the remaining bytes later. So a big buffer is better when there is a lot of
+/// output. But a big buffer also delays the first results, which matters for
+/// commands like `rg foo | head`. So this starts with the same size used by the
+/// standard library and doubles it after every flush, up to a limit.
+#[derive(Debug)]
+struct GrowingWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    out: io::Stdout,
+}
+
+impl GrowingWriter {
+    const MIN: usize = 8 * (1 << 10);
+    const MAX: usize = 64 * (1 << 10);
+
+    fn stdout() -> GrowingWriter {
+        GrowingWriter {
+            buf: Vec::with_capacity(Self::MIN),
+            limit: Self::MIN,
+            out: io::stdout(),
+        }
+    }
+
+    /// Write the bytes buffered so far, and leave the buffer empty even if
+    /// writing them fails.
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let result = self.out.write_all(&self.buf);
+        self.buf.clear();
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_cold(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.flush_buf()?;
+        self.limit = (2 * self.limit).min(Self::MAX);
+        if buf.len() >= self.limit {
+            return self.out.write(buf);
+        }
+        self.buf.reserve_exact(self.limit);
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+}
+
+impl io::Write for GrowingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.buf.len() + buf.len() > self.limit {
+            return self.write_cold(buf);
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()?;
+        self.out.flush()
+    }
+}
+
+impl Drop for GrowingWriter {
+    fn drop(&mut self) {
+        // Like `std::io::BufWriter`, ignore errors when dropped.
+        let _ = self.flush_buf();
+    }
+}
 
 /// A writer that supports coloring with either line or block buffering.
 #[derive(Debug)]
@@ -54,14 +129,29 @@ pub fn stdout_buffered_line(
 pub fn stdout_buffered_block(
     color_choice: termcolor::ColorChoice,
 ) -> StandardStream {
+    // termcolor doesn't provide a way to change its buffer. So let it decide
+    // whether and how to do coloring, and then use our own buffer unless
+    // coloring requires the Windows console APIs.
     let out = termcolor::BufferedStandardStream::stdout(color_choice);
-    StandardStream(StandardStreamKind::BlockBuffered(out))
+    StandardStream(if !out.supports_color() {
+        StandardStreamKind::BlockNoColor(termcolor::NoColor::new(
+            GrowingWriter::stdout(),
+        ))
+    } else if out.supports_hyperlinks() {
+        StandardStreamKind::BlockAnsi(termcolor::Ansi::new(
+            GrowingWriter::stdout(),
+        ))
+    } else {
+        StandardStreamKind::BlockBuffered(out)
+    })
 }
 
 #[derive(Debug)]
 enum StandardStreamKind {
     LineBuffered(termcolor::StandardStream),
     BlockBuffered(termcolor::BufferedStandardStream),
+    BlockNoColor(termcolor::NoColor<GrowingWriter>),
+    BlockAnsi(termcolor::Ansi<GrowingWriter>),
 }
 
 impl io::Write for StandardStream {
@@ -72,6 +162,8 @@ impl io::Write for StandardStream {
         match self.0 {
             LineBuffered(ref mut w) => w.write(buf),
             BlockBuffered(ref mut w) => w.write(buf),
+            BlockNoColor(ref mut w) => w.write(buf),
+            BlockAnsi(ref mut w) => w.write(buf),
         }
     }
 
@@ -82,6 +174,8 @@ impl io::Write for StandardStream {
         match self.0 {
             LineBuffered(ref mut w) => w.flush(),
             BlockBuffered(ref mut w) => w.flush(),
+            BlockNoColor(ref mut w) => w.flush(),
+            BlockAnsi(ref mut w) => w.flush(),
         }
     }
 }
@@ -94,6 +188,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref w) => w.supports_color(),
             BlockBuffered(ref w) => w.supports_color(),
+            BlockNoColor(ref w) => w.supports_color(),
+            BlockAnsi(ref w) => w.supports_color(),
         }
     }
 
@@ -104,6 +200,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref w) => w.supports_hyperlinks(),
             BlockBuffered(ref w) => w.supports_hyperlinks(),
+            BlockNoColor(ref w) => w.supports_hyperlinks(),
+            BlockAnsi(ref w) => w.supports_hyperlinks(),
         }
     }
 
@@ -114,6 +212,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref mut w) => w.set_color(spec),
             BlockBuffered(ref mut w) => w.set_color(spec),
+            BlockNoColor(ref mut w) => w.set_color(spec),
+            BlockAnsi(ref mut w) => w.set_color(spec),
         }
     }
 
@@ -124,6 +224,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref mut w) => w.set_hyperlink(link),
             BlockBuffered(ref mut w) => w.set_hyperlink(link),
+            BlockNoColor(ref mut w) => w.set_hyperlink(link),
+            BlockAnsi(ref mut w) => w.set_hyperlink(link),
         }
     }
 
@@ -134,6 +236,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref mut w) => w.reset(),
             BlockBuffered(ref mut w) => w.reset(),
+            BlockNoColor(ref mut w) => w.reset(),
+            BlockAnsi(ref mut w) => w.reset(),
         }
     }
 
@@ -144,6 +248,8 @@ impl termcolor::WriteColor for StandardStream {
         match self.0 {
             LineBuffered(ref w) => w.is_synchronous(),
             BlockBuffered(ref w) => w.is_synchronous(),
+            BlockNoColor(ref w) => w.is_synchronous(),
+            BlockAnsi(ref w) => w.is_synchronous(),
         }
     }
 }
