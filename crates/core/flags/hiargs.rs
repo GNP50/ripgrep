@@ -23,6 +23,7 @@ use crate::{
         TypeChange,
     },
     haystack::{Haystack, HaystackBuilder},
+    output::ParallelWriter,
     search::{PatternMatcher, Printer, SearchWorker, SearchWorkerBuilder},
 };
 
@@ -351,6 +352,21 @@ impl HiArgs {
             termcolor::BufferWriter::stdout(self.color.to_termcolor());
         wtr.separator(self.file_separator.clone());
         wtr
+    }
+
+    /// Returns a writer for printing the results of a parallel search to a
+    /// stdout that isn't a terminal.
+    ///
+    /// This returns `None` when stdout is a terminal. In that case, use
+    /// `HiArgs::buffer_writer`, which knows about Windows consoles.
+    pub(crate) fn parallel_writer(
+        &self,
+    ) -> Option<ParallelWriter<std::io::Stdout>> {
+        if self.is_terminal_stdout {
+            return None;
+        }
+        let sep = self.file_separator.clone();
+        Some(ParallelWriter::new(std::io::stdout(), sep))
     }
 
     /// Returns true when ripgrep had to guess to search the current working

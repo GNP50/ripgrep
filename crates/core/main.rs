@@ -14,6 +14,7 @@ mod messages;
 mod flags;
 mod haystack;
 mod logger;
+mod output;
 mod search;
 
 // Since Rust no longer uses jemalloc by default, ripgrep will, by default,
@@ -167,6 +168,11 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let started_at = std::time::Instant::now();
     let haystack_builder = args.haystack_builder();
     let bufwtr = args.buffer_writer();
+    let parwtr = args.parallel_writer();
+    let print = |buf: &termcolor::Buffer| match parwtr {
+        Some(ref parwtr) => parwtr.print(buf.as_slice()),
+        None => bufwtr.print(buf),
+    };
     let stats = args.stats().map(std::sync::Mutex::new);
     let matched = AtomicBool::new(false);
     let searched = AtomicBool::new(false);
@@ -177,7 +183,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         args.printer(mode, bufwtr.buffer()),
     )?;
     args.walk_builder()?.build_parallel().run(|| {
-        let bufwtr = &bufwtr;
+        let print = &print;
         let stats = &stats;
         let matched = &matched;
         let searched = &searched;
@@ -209,7 +215,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                     );
                 }
             }
-            if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
+            if let Err(err) = print(searcher.printer().get_mut()) {
                 // A broken pipe means graceful termination.
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
                     return WalkState::Quit;
@@ -235,7 +241,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         let stats = locked_stats.lock().unwrap();
         let mut wtr = searcher.printer().get_mut();
         let _ = print_stats(mode, &stats, started_at, &mut wtr);
-        let _ = bufwtr.print(&mut wtr);
+        let _ = print(wtr);
     }
     Ok(matched.load(Ordering::SeqCst))
 }
